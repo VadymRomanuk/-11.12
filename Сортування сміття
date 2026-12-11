@@ -1,0 +1,567 @@
+import math
+import os
+import random
+import sys
+import pygame
+LW = 720 
+MIN_LH, MAX_LH = 1200, 1700    
+FPS = 60                        
+START_LIVES = 3
+BIN_W, BIN_H = 190, 170
+BIN_RIM_H = 30
+BIN_FOLLOW = 16.0       
+ITEM = 120            
+TRASH_TYPES = ["bottle", "paper", "can", "box", "banana"]    
+GOOD_TYPES = ["apple", "flower", "star", "coin"]        
+
+WHITE = (255, 255, 255)
+DARK = (35, 45, 60)
+GREEN = (46, 160, 90)
+DARK_GREEN = (30, 120, 70)
+RED = (220, 60, 60)
+YELLOW = (250, 210, 60)
+GREY = (120, 128, 140)
+SHADOW = (25, 40, 70)
+ASSETS = {} 
+_TEXT_CACHE = {}
+def is_android():
+    return "ANDROID_ROOT" in os.environ or "ANDROID_ARGUMENT" in os.environ
+def setup_display():
+    pygame.init()
+    try:
+        if is_android():
+            screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            screen = pygame.display.set_mode((405, 720), pygame.RESIZABLE)
+    except pygame.error:
+        screen = pygame.display.set_mode((720, 1280))
+    pygame.display.set_caption("Сортування сміття")
+    sw, sh = screen.get_size()
+    short, long_ = sorted((sw, sh))
+    lh = int(LW * long_ / max(1, short))     
+    lh = max(MIN_LH, min(MAX_LH, lh))
+    return screen, lh
+def build_layout(lh):
+    cx = LW // 2
+    off = max(0, (lh - 1280) // 4)
+    def btn(cy, w=520, h=130):
+        r = pygame.Rect(0, 0, w, h)
+        r.center = (cx, cy)
+        return r
+    py = lh // 2 - 360          
+    qy = lh // 2 - 260
+    return {
+        "off": off,
+        "pause": pygame.Rect(596, 36, 96, 96),
+        "start": btn(890 + off),
+        "restart": btn(py + 450),
+        "go_menu": btn(py + 590, h=110),
+        "resume": btn(qy + 250),
+        "pause_menu": btn(qy + 400, h=110),
+        "gameover_top": py,
+        "pause_top": qy,
+    }
+def update_view(ctx, screen):
+    sw, sh = screen.get_size()
+    if ctx.get("screen_size") == (sw, sh):
+        return
+    ctx["screen_size"] = (sw, sh)
+    scale = min(sw / LW, sh / ctx["lh"])
+    vw, vh = max(1, int(LW * scale)), max(1, int(ctx["lh"] * scale))
+    ctx["scale"] = scale
+    ctx["view"] = pygame.Rect((sw - vw) // 2, (sh - vh) // 2, vw, vh)
+    screen.fill((0, 0, 0))
+def to_logical(px, py, ctx):
+    v = ctx["view"]
+    s = ctx["scale"]
+    return (px - v.x) / s, (py - v.y) / s
+def present(screen, canvas, ctx):
+    view = ctx["view"]
+    if view.size == canvas.get_size():
+        screen.blit(canvas, view.topleft)
+    else:
+        try:
+            pygame.transform.scale(canvas, view.size, screen.subsurface(view))
+        except (ValueError, pygame.error):
+            screen.blit(pygame.transform.scale(canvas, view.size), view.topleft)
+    pygame.display.flip()
+def load_fonts():
+    return {
+        "hud": pygame.font.Font(None, 48),
+        "small": pygame.font.Font(None, 42),
+        "medium": pygame.font.Font(None, 60),
+        "big": pygame.font.Font(None, 84),
+        "title": pygame.font.Font(None, 112),
+    }
+def render(text, font_key, color):
+    key = (text, font_key, color)
+    img = _TEXT_CACHE.get(key)
+    if img is None:
+        if len(_TEXT_CACHE) > 200:
+            _TEXT_CACHE.clear()
+        img = ASSETS["fonts"][font_key].render(text, True, color)
+        _TEXT_CACHE[key] = img
+    return img
+def draw_text(surface, text, font_key, color, pos, anchor="midtop", shadow=None):
+    img = render(text, font_key, color)
+    rect = img.get_rect(**{anchor: pos})
+    if shadow:
+        sh = render(text, font_key, shadow)
+        surface.blit(sh, rect.move(3, 3))
+    surface.blit(img, rect)
+def make_panel(w, h, alpha=200, color=(255, 255, 255), border=None, radius=24):
+    panel = pygame.Surface((w, h), pygame.SRCALPHA)
+    pygame.draw.rect(panel, color + (alpha,), panel.get_rect(), border_radius=radius)
+    if border:
+        pygame.draw.rect(panel, border, panel.get_rect(), 5, border_radius=radius)
+    return panel
+def draw_button(surface, rect, text, font_key, base=GREEN, edge=DARK_GREEN):
+    pygame.draw.rect(surface, edge, rect.move(0, 8), border_radius=30)
+    pygame.draw.rect(surface, base, rect, border_radius=30)
+    pygame.draw.rect(surface, WHITE, rect, 4, border_radius=30)
+    draw_text(surface, text, font_key, WHITE, rect.center, anchor="center", shadow=edge)
+def draw_heart(surface, cx, cy, size, color):
+    r = size // 4
+    pygame.draw.circle(surface, color, (cx - r, cy), r + 1)
+    pygame.draw.circle(surface, color, (cx + r, cy), r + 1)
+    pygame.draw.polygon(surface, color, [
+        (cx - 2 * r - 1, cy + r // 3), (cx + 2 * r + 1, cy + r // 3),
+        (cx, cy + int(2.3 * r)),
+    ])
+def rc(cx, cy, k, x, y, w, h):
+    return pygame.Rect(int(cx + x * k), int(cy + y * k), max(1, int(w * k)), max(1, int(h * k)))
+def draw_bottle(s, cx, cy, k):
+    pygame.draw.rect(s, (120, 190, 235), rc(cx, cy, k, -10, -8, 20, 30), border_radius=int(6 * k))
+    pygame.draw.rect(s, (120, 190, 235), rc(cx, cy, k, -5, -17, 10, 12))
+    pygame.draw.rect(s, (40, 90, 170), rc(cx, cy, k, -7, -22, 14, 6), border_radius=int(2 * k))
+    pygame.draw.rect(s, WHITE, rc(cx, cy, k, -10, 2, 20, 9))
+    pygame.draw.rect(s, (50, 110, 180), rc(cx, cy, k, -10, -8, 20, 30), 3, border_radius=int(6 * k))
+def draw_can(s, cx, cy, k):
+    pygame.draw.rect(s, (175, 180, 190), rc(cx, cy, k, -13, -14, 26, 30))
+    pygame.draw.ellipse(s, (215, 218, 225), rc(cx, cy, k, -13, -19, 26, 10))
+    pygame.draw.ellipse(s, (140, 145, 155), rc(cx, cy, k, -13, 11, 26, 10))
+    pygame.draw.rect(s, (210, 70, 60), rc(cx, cy, k, -13, -6, 26, 12))
+    pygame.draw.line(s, (110, 115, 125), (cx - 13 * k, cy - 14 * k), (cx - 13 * k, cy + 16 * k), 3)
+    pygame.draw.line(s, (110, 115, 125), (cx + 13 * k, cy - 14 * k), (cx + 13 * k, cy + 16 * k), 3)
+def draw_paper(s, cx, cy, k):
+    pts = [(-18, -8), (-8, -18), (6, -16), (18, -8), (17, 6), (8, 18), (-6, 16), (-18, 8)]
+    pts = [(cx + x * k, cy + y * k) for x, y in pts]
+    pygame.draw.polygon(s, (238, 238, 228), pts)
+    pygame.draw.polygon(s, (150, 150, 140), pts, 3)
+    for a, b in [((-8, -6), (4, -2)), ((-6, 4), (8, 8)), ((0, -11), (-2, 11))]:
+        pygame.draw.line(s, (170, 170, 160), (cx + a[0] * k, cy + a[1] * k), (cx + b[0] * k, cy + b[1] * k), 2)
+def draw_box(s, cx, cy, k):
+    pygame.draw.rect(s, (190, 140, 80), rc(cx, cy, k, -20, -14, 40, 32), border_radius=int(2 * k))
+    pygame.draw.rect(s, (165, 115, 60), rc(cx, cy, k, -20, -14, 40, 9))
+    pygame.draw.rect(s, (228, 195, 135), rc(cx, cy, k, -5, -14, 10, 32))
+    pygame.draw.rect(s, (120, 80, 40), rc(cx, cy, k, -20, -14, 40, 32), 3, border_radius=int(2 * k))
+def draw_banana(s, cx, cy, k):
+    outer, inner = [], []
+    for i in range(0, 181, 15):
+        a = math.radians(i)
+        outer.append((cx + 22 * k * math.cos(a), cy + (-8 + 20 * math.sin(a)) * k))
+        inner.append((cx + 22 * k * math.cos(a), cy + (-8 + 9 * math.sin(a)) * k))
+    pts = outer + inner[::-1]
+    pygame.draw.polygon(s, (245, 215, 60), pts)
+    pygame.draw.polygon(s, (170, 130, 30), pts, 3)
+    pygame.draw.circle(s, (110, 80, 40), (int(cx - 22 * k), int(cy - 8 * k)), int(3 * k))
+    pygame.draw.circle(s, (110, 80, 40), (int(cx + 22 * k), int(cy - 8 * k)), int(3 * k))
+def draw_apple(s, cx, cy, k):
+    red = (215, 45, 50)
+    pygame.draw.circle(s, red, (int(cx - 7 * k), int(cy + 3 * k)), int(13 * k))
+    pygame.draw.circle(s, red, (int(cx + 7 * k), int(cy + 3 * k)), int(13 * k))
+    pygame.draw.circle(s, red, (int(cx), int(cy + 8 * k)), int(12 * k))
+    pygame.draw.line(s, (110, 70, 30), (cx, cy - 8 * k), (cx + 3 * k, cy - 19 * k), max(2, int(3 * k)))
+    pygame.draw.ellipse(s, (60, 170, 70), rc(cx, cy, k, 3, -19, 13, 7))
+    pygame.draw.circle(s, (255, 150, 150), (int(cx - 9 * k), int(cy)), int(3 * k))
+def draw_flower(s, cx, cy, k):
+    for i in range(5):
+        a = i * 2 * math.pi / 5 - math.pi / 2
+        pygame.draw.circle(s, (240, 110, 170),
+                           (int(cx + 11 * k * math.cos(a)), int(cy + 11 * k * math.sin(a))), int(9 * k))
+    pygame.draw.circle(s, YELLOW, (int(cx), int(cy)), int(7 * k))
+def draw_star(s, cx, cy, k):
+    pts = []
+    for i in range(10):
+        a = -math.pi / 2 + i * math.pi / 5
+        r = (21 if i % 2 == 0 else 9) * k
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    pygame.draw.polygon(s, (255, 205, 40), pts)
+    pygame.draw.polygon(s, (200, 150, 20), pts, 3)
+def draw_coin(s, cx, cy, k):
+    pygame.draw.circle(s, (230, 180, 40), (int(cx), int(cy)), int(18 * k))
+    pygame.draw.circle(s, (180, 130, 20), (int(cx), int(cy)), int(18 * k), 4)
+    pygame.draw.circle(s, (250, 215, 90), (int(cx), int(cy)), int(11 * k))
+    pygame.draw.line(s, (180, 130, 20), (cx, cy - 7 * k), (cx, cy + 7 * k), max(2, int(3 * k)))
+ITEM_DRAWERS = {
+    "bottle": draw_bottle, "paper": draw_paper, "can": draw_can, "box": draw_box,
+    "banana": draw_banana, "apple": draw_apple, "flower": draw_flower,
+    "star": draw_star, "coin": draw_coin,
+}
+def make_sprite(kind):
+    s = pygame.Surface((ITEM, ITEM), pygame.SRCALPHA)
+    c = ITEM // 2
+    if kind in GOOD_TYPES:
+        pygame.draw.circle(s, (225, 248, 230), (c, c), 57)
+        pygame.draw.circle(s, (60, 170, 100), (c, c), 57, 6)
+        ITEM_DRAWERS[kind](s, c, c, 1.5)
+    else:
+        ITEM_DRAWERS[kind](s, c, c, 1.9)
+    return s.convert_alpha()
+def make_bin_sprites():
+    body = pygame.Surface((BIN_W, BIN_H), pygame.SRCALPHA)
+    pts = [(12, 26), (BIN_W - 12, 26), (BIN_W - 30, BIN_H - 2), (30, BIN_H - 2)]
+    pygame.draw.polygon(body, (40, 150, 95), pts)
+    for f in (0.28, 0.5, 0.72):
+        xt = 12 + (BIN_W - 24) * f
+        xb = 30 + (BIN_W - 60) * f
+        pygame.draw.line(body, (95, 200, 135), (xt, 40), (xb, BIN_H - 14), 6)
+    pygame.draw.polygon(body, WHITE, pts, 6)
+    cx, cy = BIN_W // 2, 100
+    pygame.draw.polygon(body, WHITE, [(cx, cy - 26), (cx + 26, cy + 18), (cx - 26, cy + 18)], 6)
+    rim = pygame.Surface((BIN_W, BIN_RIM_H), pygame.SRCALPHA)
+    pygame.draw.rect(rim, (70, 185, 120), rim.get_rect(), border_radius=15)
+    pygame.draw.rect(rim, WHITE, rim.get_rect(), 5, border_radius=15)
+    return body.convert_alpha(), rim.convert_alpha()
+def make_background(lh, ground_y):
+    bg = pygame.Surface((LW, lh))
+    top, bottom = (85, 165, 235), (205, 238, 255)
+    for y in range(lh):
+        t = y / lh
+        color = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+        pygame.draw.line(bg, color, (0, y), (LW, y))
+    for cx, cy, s in [(130, 250, 1.4), (520, 420, 1.8), (610, 720, 1.2), (160, 900, 1.5)]:
+        for dx, dy, r in [(-30, 5, 22), (0, -8, 28), (32, 4, 24), (10, 10, 22)]:
+            pygame.draw.circle(bg, (255, 255, 255), (int(cx + dx * s), int(cy + dy * s)), int(r * s))
+    pygame.draw.ellipse(bg, (165, 218, 178), (-160, ground_y - 150, 640, 300))
+    pygame.draw.ellipse(bg, (130, 198, 152), (260, ground_y - 110, 700, 260))
+    pygame.draw.rect(bg, (238, 220, 170), (0, ground_y, LW, lh - ground_y))
+    pygame.draw.rect(bg, (205, 180, 120), (0, ground_y, LW, 8))
+    return bg.convert()
+def init_assets(lh, ground_y):
+    ASSETS["fonts"] = load_fonts()
+    ASSETS["bg"] = make_background(lh, ground_y)
+    ASSETS["sprites"] = {k: make_sprite(k) for k in TRASH_TYPES + GOOD_TYPES}
+    ASSETS["sprites_small"] = {
+        k: pygame.transform.smoothscale(v, (92, 92)) for k, v in ASSETS["sprites"].items()
+    }
+    ASSETS["bin_body"], ASSETS["bin_rim"] = make_bin_sprites()
+    ASSETS["panel_score"] = make_panel(320, 96, 215)
+    ASSETS["panel_lives"] = make_panel(220, 96, 215)
+    pause_panel = make_panel(96, 96, 215)
+    pygame.draw.rect(pause_panel, DARK, (30, 26, 12, 44), border_radius=4)
+    pygame.draw.rect(pause_panel, DARK, (54, 26, 12, 44), border_radius=4)
+    ASSETS["panel_pause"] = pause_panel
+    for name, color in (("heart_full", RED), ("heart_empty", (190, 192, 198))):
+        h = pygame.Surface((60, 60), pygame.SRCALPHA)
+        draw_heart(h, 30, 24, 44, color)
+        ASSETS[name] = h.convert_alpha()
+class Item:
+    def __init__(self, kind, speed):
+        self.kind = kind
+        self.is_trash = kind in TRASH_TYPES
+        self.speed = speed
+        self.y = float(-ITEM)
+        self.rect = pygame.Rect(random.randint(10, LW - ITEM - 10), -ITEM, ITEM, ITEM)
+    @property
+    def hitbox(self):
+        return self.rect.inflate(-36, -36)
+    def update(self, dt):
+        self.y += self.speed * dt
+        self.rect.y = int(self.y)
+class GameState:
+    def __init__(self, lh):
+        self.lh = lh
+        self.ground_y = lh - 80
+        self.best = 0
+        self.mode = "menu"          
+        self.frozen = None   
+        self.reset()
+    def reset(self):
+        self.score = 0
+        self.lives = START_LIVES
+        self.items = []
+        self.particles = []
+        self.texts = []
+        self.spawn_timer = 0.8
+        self.flash = 0.0
+        self.bump = 0.0
+        self.target_x = LW / 2.0
+        self.bin_x = LW / 2.0 - BIN_W / 2.0
+    @property
+    def difficulty(self):
+        return min(3.0, 1.0 + self.score * 0.04)
+    @property
+    def bin_y(self):
+        return self.ground_y - BIN_H + 24
+    @property
+    def catch_rect(self):
+        return pygame.Rect(int(self.bin_x) + 14, self.bin_y, BIN_W - 28, 54)
+def set_mode(state, mode):
+    state.mode = mode
+    state.frozen = None
+def start_game(state):
+    state.reset()
+    set_mode(state, "play")
+def spawn_particles(state, x, y, color, count=10):
+    if len(state.particles) > 80:
+        return
+    for _ in range(count):
+        ang = random.uniform(0, 2 * math.pi)
+        spd = random.uniform(120, 420)
+        life = random.uniform(0.35, 0.7)
+        state.particles.append({"x": x, "y": y, "vx": math.cos(ang) * spd,
+                                "vy": math.sin(ang) * spd - 160,
+                                "life": life, "max": life, "color": color})
+def spawn_text(state, text, x, y, color):
+    x = max(120, min(LW - 120, x))
+    state.texts.append({"text": text, "x": x, "y": y, "life": 0.9, "color": color})
+def update_effects(state, dt):
+    for p in state.particles[:]:
+        p["life"] -= dt
+        if p["life"] <= 0:
+            state.particles.remove(p)
+            continue
+        p["vy"] += 900 * dt
+        p["x"] += p["vx"] * dt
+        p["y"] += p["vy"] * dt
+    for t in state.texts[:]:
+        t["life"] -= dt
+        t["y"] -= 110 * dt
+        if t["life"] <= 0:
+            state.texts.remove(t)
+    state.flash = max(0.0, state.flash - dt)
+    state.bump = max(0.0, state.bump - dt * 5)
+def set_target(state, x):
+    state.target_x = max(BIN_W / 2.0, min(LW - BIN_W / 2.0, x))
+def update_bin(state, dt):
+    goal = state.target_x - BIN_W / 2.0
+    state.bin_x += (goal - state.bin_x) * min(1.0, BIN_FOLLOW * dt)
+    state.bin_x = max(0.0, min(LW - BIN_W, state.bin_x))
+def spawn_item(state):
+    kind = random.choice(TRASH_TYPES if random.random() < 0.58 else GOOD_TYPES)
+    speed = random.uniform(270, 380) * state.difficulty
+    state.items.append(Item(kind, speed))
+def update_spawning(state, dt):
+    state.spawn_timer -= dt
+    if state.spawn_timer <= 0:
+        spawn_item(state)
+        base = max(0.5, 1.2 - state.score * 0.01)
+        state.spawn_timer = base * random.uniform(0.75, 1.25)
+def lose_life(state, x, y):
+    state.lives -= 1
+    state.flash = 0.3
+    spawn_particles(state, x, y, RED)
+    spawn_text(state, "-1 життя", x, y - 30, RED)
+    if state.lives <= 0:
+        state.lives = 0
+        state.best = max(state.best, state.score)
+        set_mode(state, "gameover")
+def check_collisions(state):
+    catch = state.catch_rect
+    for item in state.items[:]:
+        if item.hitbox.colliderect(catch):
+            state.items.remove(item)
+            state.bump = 1.0
+            cx, cy = item.rect.center
+            if item.is_trash:
+                state.score += 1
+                spawn_particles(state, cx, cy, (80, 210, 120))
+                spawn_text(state, "+1", cx, cy - 20, DARK_GREEN)
+            else:
+                lose_life(state, cx, cy)
+                if state.mode == "gameover":
+                    return
+            continue
+        if item.rect.centery >= state.ground_y - 20:
+            state.items.remove(item)
+            if item.is_trash:
+                lose_life(state, item.rect.centerx, state.ground_y - 30)
+                if state.mode == "gameover":
+                    return
+def update_game(state, dt):
+    update_bin(state, dt)
+    update_spawning(state, dt)
+    for item in state.items:
+        item.update(dt)
+    check_collisions(state)
+    update_effects(state, dt)
+def draw_bin(surface, x, y, lift=0):
+    surface.blit(ASSETS["bin_body"], (int(x), int(y)))
+    surface.blit(ASSETS["bin_rim"], (int(x), int(y) + 8 - lift))
+def draw_hud(surface, state):
+    surface.blit(ASSETS["panel_score"], (20, 36))
+    draw_text(surface, "Рахунок: %d" % state.score, "hud", DARK, (180, 84), anchor="center")
+    surface.blit(ASSETS["panel_lives"], (352, 36))
+    for i in range(START_LIVES):
+        img = ASSETS["heart_full"] if i < state.lives else ASSETS["heart_empty"]
+        surface.blit(img, (352 + 20 + i * 64, 36 + 20))
+    surface.blit(ASSETS["panel_pause"], (596, 36))
+def draw_game(surface, state):
+    surface.blit(ASSETS["bg"], (0, 0))
+    sprites = ASSETS["sprites"]
+    for item in state.items:
+        surface.blit(sprites[item.kind], item.rect.topleft)
+    draw_bin(surface, state.bin_x, state.bin_y, int(14 * state.bump))
+    for p in state.particles:
+        size = max(3, int(10 * p["life"] / p["max"]))
+        pygame.draw.circle(surface, p["color"], (int(p["x"]), int(p["y"])), size)
+    for t in state.texts:
+        draw_text(surface, t["text"], "medium", t["color"], (int(t["x"]), int(t["y"])),
+                  anchor="center", shadow=WHITE)
+    if state.flash > 0:
+        overlay = pygame.Surface((LW, state.lh), pygame.SRCALPHA)
+        overlay.fill((255, 0, 0, int(90 * state.flash / 0.3)))
+        surface.blit(overlay, (0, 0))
+    draw_hud(surface, state)
+def draw_legend_panel(surface, rect, title, kinds, color):
+    surface.blit(make_panel(rect.w, rect.h, 225, border=color), rect.topleft)
+    draw_text(surface, title, "hud", color, (rect.centerx, rect.y + 12))
+    step = rect.w // len(kinds)
+    for i, kind in enumerate(kinds):
+        img = ASSETS["sprites_small"][kind]
+        surface.blit(img, img.get_rect(center=(rect.x + step // 2 + i * step, rect.y + 98)))
+def build_menu_layer(lh, ui):
+    layer = ASSETS["bg"].copy()
+    off = ui["off"]
+    draw_text(layer, "Сортування", "title", WHITE, (LW // 2, 90 + off), shadow=SHADOW)
+    draw_text(layer, "сміття", "title", YELLOW, (LW // 2, 185 + off), shadow=SHADOW)
+    draw_legend_panel(layer, pygame.Rect(40, 310 + off, 640, 150), "Ловіть: це сміття",
+                      TRASH_TYPES, GREEN)
+    draw_legend_panel(layer, pygame.Rect(40, 480 + off, 640, 150), "Не ловіть: це не сміття",
+                      GOOD_TYPES, RED)
+    draw_text(layer, "+1 бал: сміття в корзині", "small", DARK, (LW // 2, 650 + off))
+    draw_text(layer, "-1 життя: не сміття в корзині", "small", DARK, (LW // 2, 690 + off))
+    draw_text(layer, "-1 життя: сміття впало повз корзину", "small", DARK, (LW // 2, 730 + off))
+    draw_text(layer, "Водіть пальцем по екрану - корзина рухається за ним", "small", DARK,
+              (LW // 2, 772 + off))
+    draw_button(layer, ui["start"], "Почати гру", "big")
+    return layer
+def draw_menu(surface, state, ticks):
+    surface.blit(ASSETS["menu_layer"], (0, 0))
+    if state.best > 0:
+        draw_text(surface, "Рекорд: %d" % state.best, "medium", DARK_GREEN, (LW // 2, 24), shadow=WHITE)
+    bob = int(math.sin(ticks * 3.0) * 8)
+    draw_bin(surface, LW // 2 - BIN_W // 2, state.bin_y + bob)
+def build_frozen(canvas, state, ui):
+    draw_game(canvas, state)
+    dim = pygame.Surface((LW, state.lh), pygame.SRCALPHA)
+    dim.fill((15, 25, 40, 150))
+    canvas.blit(dim, (0, 0))
+    if state.mode == "paused":
+        top = ui["pause_top"]
+        canvas.blit(make_panel(620, 500, 240, border=GREEN, radius=36), (50, top))
+        draw_text(canvas, "Пауза", "big", DARK, (LW // 2, top + 50))
+        draw_button(canvas, ui["resume"], "Продовжити", "medium")
+        draw_button(canvas, ui["pause_menu"], "Меню", "medium", base=(90, 110, 140), edge=(60, 75, 100))
+    else:
+        top = ui["gameover_top"]
+        canvas.blit(make_panel(620, 680, 240, border=RED, radius=36), (50, top))
+        draw_text(canvas, "Гру завершено", "big", DARK, (LW // 2, top + 40))
+        draw_text(canvas, "Ваш результат", "hud", GREY, (LW // 2, top + 150))
+        draw_text(canvas, str(state.score), "title", DARK_GREEN, (LW // 2, top + 190))
+        draw_text(canvas, "Рекорд: %d" % state.best, "hud", DARK, (LW // 2, top + 320))
+        draw_button(canvas, ui["restart"], "Грати знову", "medium")
+        draw_button(canvas, ui["go_menu"], "Меню", "medium", base=(90, 110, 140), edge=(60, 75, 100))
+    state.frozen = canvas.copy()
+def on_press(state, x, y, ui):
+    m = state.mode
+    if m == "menu":
+        if ui["start"].collidepoint(x, y):
+            start_game(state)
+    elif m == "play":
+        if ui["pause"].inflate(24, 24).collidepoint(x, y):
+            set_mode(state, "paused")
+        else:
+            set_target(state, x)
+    elif m == "paused":
+        if ui["resume"].collidepoint(x, y):
+            set_mode(state, "play")
+        elif ui["pause_menu"].collidepoint(x, y):
+            set_mode(state, "menu")
+    elif m == "gameover":
+        if ui["restart"].collidepoint(x, y):
+            start_game(state)
+        elif ui["go_menu"].collidepoint(x, y):
+            set_mode(state, "menu")
+def on_drag(state, x):
+    if state.mode == "play":
+        set_target(state, x)
+def handle_events(state, ctx):
+    ui = ctx["ui"]
+    f_down = getattr(pygame, "FINGERDOWN", -1)
+    f_move = getattr(pygame, "FINGERMOTION", -1)
+    bg_events = tuple(getattr(pygame, n) for n in ("APP_WILLENTERBACKGROUND", "WINDOWFOCUSLOST")
+                      if hasattr(pygame, n))
+    back_key = getattr(pygame, "K_AC_BACK", pygame.K_ESCAPE)
+    for event in pygame.event.get():
+        t = event.type
+        if t == pygame.QUIT:
+            return False
+        elif t == f_down or t == f_move:
+            sw, sh = pygame.display.get_surface().get_size()
+            x, y = to_logical(event.x * sw, event.y * sh, ctx)
+            if t == f_down:
+                on_press(state, x, y, ui)
+            else:
+                on_drag(state, x)
+        elif t == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if not getattr(event, "touch", False):  
+                x, y = to_logical(event.pos[0], event.pos[1], ctx)
+                on_press(state, x, y, ui)
+        elif t == pygame.MOUSEMOTION and event.buttons[0]:
+            if not getattr(event, "touch", False):
+                x, _ = to_logical(event.pos[0], event.pos[1], ctx)
+                on_drag(state, x)
+
+        elif t in bg_events:
+            if state.mode == "play":                    
+                set_mode(state, "paused")
+
+        elif t == pygame.KEYDOWN and event.key in (back_key, pygame.K_ESCAPE):
+            if state.mode == "play":
+                set_mode(state, "paused")
+            elif state.mode == "paused":
+                set_mode(state, "play")
+            elif state.mode == "gameover":
+                set_mode(state, "menu")
+            else:
+                return False
+    return True
+def make_context(screen, lh):
+    ctx = {"lh": lh, "ui": build_layout(lh)}
+    update_view(ctx, screen)
+    return ctx
+def main():
+    screen, lh = setup_display()
+    ctx = make_context(screen, lh)
+    state = GameState(lh)
+    init_assets(lh, state.ground_y)
+    ASSETS["menu_layer"] = build_menu_layer(lh, ctx["ui"])
+    canvas = pygame.Surface((LW, lh)).convert()
+    clock = pygame.time.Clock()
+    running = True
+    while running:
+        dt = min(clock.tick(FPS) / 1000.0, 0.05)   
+        screen = pygame.display.get_surface()
+        update_view(ctx, screen)
+
+        running = handle_events(state, ctx)
+
+        if state.mode == "play":
+            update_game(state, dt)
+
+        if state.mode == "menu":
+            draw_menu(canvas, state, pygame.time.get_ticks() / 1000.0)
+            present(screen, canvas, ctx)
+        elif state.mode == "play":
+            draw_game(canvas, state)
+            present(screen, canvas, ctx)
+        else:                                          
+            if state.frozen is None:
+                build_frozen(canvas, state, ctx["ui"])
+            present(screen, state.frozen, ctx)
+    pygame.quit()
+    sys.exit()
+if __name__ == "__main__":
+    main()
